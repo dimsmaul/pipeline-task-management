@@ -1,0 +1,66 @@
+name: Feature → Dev Pipeline
+
+on:
+  pull_request:
+    branches: [dev]
+    types: [closed]
+
+jobs:
+  extract-tasks:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    outputs:
+      task_ids: ${{ steps.extract.outputs.task_ids }}
+    steps:
+      - name: Extract Task ID from PR title
+        id: extract
+        run: |
+          TITLE="${{ github.event.pull_request.title }}"
+          TASK_ID=$(echo "$TITLE" | grep -oP '\[TASK-\K\d+(?=\])')
+          echo "task_ids=$TASK_ID" >> $GITHUB_OUTPUT
+
+  build-docker:
+    needs: extract-tasks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build & Push Docker Image
+        run: |
+          docker build -t myapp:dev .
+          echo "${{ secrets.DOCKER_PASSWORD }}" | docker login \
+            -u "${{ secrets.DOCKER_USERNAME }}" --password-stdin
+          docker tag myapp:dev ${{ secrets.DOCKER_REGISTRY }}/myapp:dev
+          docker push ${{ secrets.DOCKER_REGISTRY }}/myapp:dev
+
+  update-task-testing:
+    needs: [extract-tasks, build-docker]
+    if: success()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update Task → TESTING
+        run: |
+          curl -s -o /dev/null -w "%{http_code}" \
+            -X POST "${{ secrets.TASK_API_URL }}/api/tasks/bulk-update" \
+            -H "Authorization: Bearer ${{ secrets.TASK_API_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "task_ids": ["TASK-${{ needs.extract-tasks.outputs.task_ids }}"],
+              "status": "testing"
+            }'
+
+  notify-error:
+    needs: [extract-tasks, build-docker]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update Task → ERROR
+        run: |
+          curl -s -o /dev/null -w "%{http_code}" \
+            -X PATCH "${{ secrets.TASK_API_URL }}/api/tasks/TASK-${{ needs.extract-tasks.outputs.task_ids }}" \
+            -H "Authorization: Bearer ${{ secrets.TASK_API_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "status": "error",
+              "error_message": "Build failed on dev pipeline — ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            }'

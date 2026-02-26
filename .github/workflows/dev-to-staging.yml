@@ -1,0 +1,98 @@
+name: Dev → Staging Pipeline
+
+on:
+  pull_request:
+    branches: [staging]
+    types: [closed]
+
+jobs:
+  extract-all-tasks:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    outputs:
+      task_ids_json: ${{ steps.extract.outputs.task_ids_json }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Extract All Task IDs
+        id: extract
+        run: |
+          git fetch origin staging
+          TASK_IDS=$(git log origin/staging..HEAD --pretty=format:"%s" \
+            | grep -oP '\[TASK-\K\d+(?=\])' \
+            | sort -u)
+
+          JSON=$(echo "$TASK_IDS" \
+            | awk '{printf "\"TASK-%s\"", $1}' \
+            | paste -sd ',' \
+            | sed 's/.*/[&]/')
+
+          echo "task_ids_json=$JSON" >> $GITHUB_OUTPUT
+          echo "Found: $JSON"
+
+  build-docker:
+    needs: extract-all-tasks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build & Push Docker Image (staging)
+        run: |
+          docker build -t myapp:staging .
+          echo "${{ secrets.DOCKER_PASSWORD }}" | docker login \
+            -u "${{ secrets.DOCKER_USERNAME }}" --password-stdin
+          docker tag myapp:staging ${{ secrets.DOCKER_REGISTRY }}/myapp:staging
+          docker push ${{ secrets.DOCKER_REGISTRY }}/myapp:staging
+
+  deploy-staging:
+    needs: build-docker
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to Staging
+        run: |
+          echo "Deploying to staging server..."
+          # ssh deploy / kubectl apply / etc
+
+  update-tasks-done:
+    needs: [extract-all-tasks, deploy-staging]
+    if: success()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Bulk Update Tasks → DONE
+        run: |
+          curl -s -o /dev/null -w "%{http_code}" \
+            -X POST "${{ secrets.TASK_API_URL }}/api/tasks/bulk-update" \
+            -H "Authorization: Bearer ${{ secrets.TASK_API_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "task_ids": ${{ needs.extract-all-tasks.outputs.task_ids_json }},
+              "status": "done"
+            }'
+
+  notify-bulk-error:
+    needs: [extract-all-tasks, build-docker, deploy-staging]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine Failed Job
+        id: failed_job
+        run: |
+          if [ "${{ needs.build-docker.result }}" == "failure" ]; then
+            echo "job=build-docker" >> $GITHUB_OUTPUT
+          elif [ "${{ needs.deploy-staging.result }}" == "failure" ]; then
+            echo "job=deploy-staging" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Bulk Update Tasks → ERROR
+        run: |
+          curl -s -o /dev/null -w "%{http_code}" \
+            -X POST "${{ secrets.TASK_API_URL }}/api/tasks/bulk-update" \
+            -H "Authorization: Bearer ${{ secrets.TASK_API_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "task_ids": ${{ needs.extract-all-tasks.outputs.task_ids_json }},
+              "status": "error",
+              "error_message": "[${{ steps.failed_job.outputs.job }}] failed on staging pipeline — ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            }'
